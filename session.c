@@ -42,10 +42,12 @@ static LIST_HEAD(destroy_callbacks);
 
 enum {
 	RPC_SN_TIMEOUT,
+	RPC_SN_USERNAME,
 	__RPC_SN_MAX,
 };
 static const struct blobmsg_policy new_policy[__RPC_SN_MAX] = {
 	[RPC_SN_TIMEOUT] = { .name = "timeout", .type = BLOBMSG_TYPE_INT32 },
+	[RPC_SN_USERNAME] = { .name = "username", .type = BLOBMSG_TYPE_STRING },
 };
 
 enum {
@@ -385,24 +387,76 @@ rpc_session_get(const char *id)
 	return ses;
 }
 
+static struct uci_section *
+rpc_login_test_login(struct uci_context *uci,
+                     const char *username, const char *password);
+
+static void
+rpc_login_setup_acls(struct rpc_session *ses, struct uci_section *login);
+
+static void
+rpc_session_set(struct rpc_session *ses, struct blob_attr *val);
+
 static int
 rpc_handle_create(struct ubus_context *ctx, struct ubus_object *obj,
                   struct ubus_request_data *req, const char *method,
                   struct blob_attr *msg)
 {
+	struct uci_context *uci = NULL;
+	struct uci_section *login = NULL;
 	struct rpc_session *ses;
-	struct blob_attr *tb;
+	struct blob_attr *tb[__RPC_SN_MAX];
 	int timeout = RPC_DEFAULT_SESSION_TIMEOUT;
+	int rv = 0;
 
-	blobmsg_parse(new_policy, __RPC_SN_MAX, &tb, blob_data(msg), blob_len(msg));
-	if (tb)
-		timeout = blobmsg_get_u32(tb);
+	blobmsg_parse(new_policy, __RPC_SN_MAX, tb, blob_data(msg), blob_len(msg));
+	if (tb[RPC_SN_TIMEOUT])
+		timeout = blobmsg_get_u32(tb[RPC_SN_TIMEOUT]);
+
+	/*
+	 * With a username, set the session up for a user whose identity the
+	 * caller has established by other means (e.g. a passkey): the ACLs
+	 * come from the user's login section, as they would for a password
+	 * login, and from nowhere else.
+	 */
+	if (tb[RPC_SN_USERNAME]) {
+		if (!*blobmsg_get_string(tb[RPC_SN_USERNAME]))
+			return UBUS_STATUS_INVALID_ARGUMENT;
+
+		uci = uci_alloc_context();
+
+		if (!uci)
+			return UBUS_STATUS_UNKNOWN_ERROR;
+
+		/* a NULL password matches the login section by username alone */
+		login = rpc_login_test_login(uci,
+			blobmsg_get_string(tb[RPC_SN_USERNAME]), NULL);
+
+		if (!login) {
+			rv = UBUS_STATUS_PERMISSION_DENIED;
+			goto out;
+		}
+	}
 
 	ses = rpc_session_create(timeout);
-	if (ses)
-		rpc_session_dump(ses, ctx, req);
+	if (!ses) {
+		if (login)
+			rv = UBUS_STATUS_UNKNOWN_ERROR;
+		goto out;
+	}
 
-	return 0;
+	if (login) {
+		rpc_login_setup_acls(ses, login);
+		rpc_session_set(ses, tb[RPC_SN_USERNAME]);
+	}
+
+	rpc_session_dump(ses, ctx, req);
+
+out:
+	if (uci)
+		uci_free_context(uci);
+
+	return rv;
 }
 
 static int
